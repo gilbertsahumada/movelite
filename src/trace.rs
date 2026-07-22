@@ -193,7 +193,7 @@ pub struct TracerMeter<G> {
     /// Number of user-provided entry arguments (from the txn payload, excluding
     /// the leading `&signer` params the VM injects). Used to strip signers from
     /// the recorded root args.
-    user_arg_count: usize,
+    user_arg_count: Option<usize>,
 }
 
 impl<G> TracerMeter<G> {
@@ -207,7 +207,7 @@ impl<G> TracerMeter<G> {
         Self {
             base,
             frames: vec![FrameBuilder::function(module_id, func_name, ty_args)],
-            user_arg_count,
+            user_arg_count: Some(user_arg_count),
         }
     }
 
@@ -215,10 +215,19 @@ impl<G> TracerMeter<G> {
         Self {
             base,
             frames: vec![FrameBuilder::script()],
-            user_arg_count,
+            user_arg_count: Some(user_arg_count),
         }
     }
 
+    /// Seeds a script-shaped root for payloads whose entry point is unknown.
+    /// Signer arguments cannot be distinguished, so preserve all arguments.
+    pub fn new_unknown(base: G) -> Self {
+        Self {
+            base,
+            frames: vec![FrameBuilder::script()],
+            user_arg_count: None,
+        }
+    }
 }
 
 impl<G> TracerMeter<G>
@@ -432,7 +441,8 @@ where
     ) -> PartialVMResult<()> {
         let decoded: Vec<TracedArg> = args.clone().map(decode_value).collect();
         // CALL bytecode cost belongs to the caller (still the active frame).
-        let res = self.charge_to_active(|base| base.charge_call(module_id, func_name, args, num_locals));
+        let res =
+            self.charge_to_active(|base| base.charge_call(module_id, func_name, args, num_locals));
         // Only push the callee frame if the charge succeeded; on out-of-gas the
         // interpreter never enters the callee, so a pushed frame would be a
         // phantom in the partial tree / abort stack.
@@ -508,7 +518,11 @@ where
         let res = self
             .charge_to_active(|base| base.charge_borrow_global(is_mut, is_generic, ty, is_success));
         if is_success {
-            let op = if is_mut { "borrow_global_mut" } else { "borrow_global" };
+            let op = if is_mut {
+                "borrow_global_mut"
+            } else {
+                "borrow_global"
+            };
             self.active().node.storage.push(StorageOp {
                 op: op.to_string(),
                 ty: ty_tag.to_canonical_string(),
@@ -576,7 +590,10 @@ where
     // returning Move frame's values, before the frame is popped. This is also
     // what gives correct sibling structure — Move frames pop here, not on RET.
     #[cfg(feature = "trace_patches")]
-    fn record_move_return(&mut self, ret_vals: impl ExactSizeIterator<Item = impl ValueView> + Clone) {
+    fn record_move_return(
+        &mut self,
+        ret_vals: impl ExactSizeIterator<Item = impl ValueView> + Clone,
+    ) {
         let decoded: Vec<TracedArg> = ret_vals.map(decode_value).collect();
         let decoded = if decoded.is_empty() {
             vec![unit_arg()]
@@ -605,14 +622,17 @@ where
             // Entry function: module + name must match the pre-seeded root.
             (Some(want_fn), Some(mid)) => {
                 Some(format_module_id(mid)) == self.frames[0].node.module && name == want_fn
-            },
+            }
             // Script root: the entry has no module.
             (None, None) => true,
             _ => false,
         };
         if matches {
             // Strip leading `&signer` params (VM-injected, not in the txn args).
-            let skip = args.len().saturating_sub(self.user_arg_count);
+            let skip = self
+                .user_arg_count
+                .map(|count| args.len().saturating_sub(count))
+                .unwrap_or(0);
             self.frames[0].node.args = args.skip(skip).map(decode_value).collect();
         }
     }
@@ -798,7 +818,7 @@ impl Container {
                     map.insert(i.to_string(), item);
                 }
                 Json::Object(map)
-            },
+            }
         }
     }
 }
@@ -825,7 +845,7 @@ impl JsonBuilder {
                 None => {
                     self.root = Some(cur);
                     return;
-                },
+                }
                 Some(frame) => {
                     frame.items.push(cur);
                     frame.remaining = frame.remaining.saturating_sub(1);
@@ -835,7 +855,7 @@ impl JsonBuilder {
                     } else {
                         return;
                     }
-                },
+                }
             }
         }
     }

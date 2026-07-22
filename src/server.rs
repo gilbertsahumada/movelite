@@ -459,46 +459,13 @@ async fn submit_transaction(
     // execute_and_record holds the session lock across execute + version-bump +
     // store, so a concurrent submit can't interleave between the commit and its
     // bookkeeping (audit #10). Running the steps as separate SessionWrapper
-    // calls would NOT be atomic — each takes its own lock. The committed record
-    // is built inside the held lock via this closure.
+    // calls would NOT be atomic — each takes its own lock.
     let record = {
-        let hash_field = tx_hash.clone();
-        let sender = sender.clone();
-        let seq_num = seq_num.clone();
-        let max_gas = max_gas.clone();
-        let gas_price = gas_price.clone();
-        let expiration = expiration.clone();
-        let store_key = tx_hash.clone();
-        run_blocking(&session, move |s| {
-            s.execute_and_record(txn, store_key, |version, vm_status, gas_used| {
-                let success = *vm_status == aptos_types::vm_status::VMStatus::Executed;
-                let vm_status_str = if success {
-                    "Executed successfully".to_string()
-                } else {
-                    format!("{:?}", vm_status)
-                };
-                serde_json::json!({
-                    "type": "user_transaction",
-                    "hash": hash_field,
-                    "success": success,
-                    "vm_status": vm_status_str,
-                    "version": version.to_string(),
-                    "sender": sender,
-                    "sequence_number": seq_num,
-                    "max_gas_amount": max_gas,
-                    "gas_unit_price": gas_price,
-                    "expiration_timestamp_secs": expiration,
-                    "gas_used": gas_used.to_string(),
-                    "timestamp": "0"
-                })
-            })
-        })
-        .await
-        .map_err(to_json_error)?
+        run_blocking(&session, move |s| s.execute_and_record(txn))
+            .await
+            .map_err(to_json_error)?
     };
-    record.map_err(|e| {
-        to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-    })?;
+    record.map_err(|e| to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
 
     Ok(Json(serde_json::json!({
         "type": "pending_transaction",
@@ -575,7 +542,7 @@ async fn trace_transaction(
     Query(params): Query<TraceParams>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<crate::trace::TraceResponse>, ApiError> {
     let commit = params.commit.unwrap_or(false);
     require_bcs_content_type(&headers)?;
     reject_bcs_accept(&headers)?;
@@ -597,9 +564,7 @@ async fn trace_transaction(
         .map_err(to_json_error)?
         .map_err(|e| to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
 
-    serde_json::to_value(trace)
-        .map(Json)
-        .map_err(|e| to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))
+    Ok(Json(trace))
 }
 
 #[derive(Deserialize)]
@@ -819,7 +784,9 @@ fn require_auth(headers: &HeaderMap, state: &ServerState) -> Result<(), (StatusC
         return Ok(());
     };
 
-    let provided = headers.get("x-movelite-token").and_then(|v| v.to_str().ok());
+    let provided = headers
+        .get("x-movelite-token")
+        .and_then(|v| v.to_str().ok());
 
     if provided == Some(expected.as_str()) {
         Ok(())
@@ -848,10 +815,7 @@ mod tests {
 
     #[test]
     fn content_type_sdk_bcs_passes() {
-        let h = headers(&[(
-            "content-type",
-            "application/x.aptos.signed_transaction+bcs",
-        )]);
+        let h = headers(&[("content-type", "application/x.aptos.signed_transaction+bcs")]);
         assert!(require_bcs_content_type(&h).is_ok());
     }
 
@@ -879,10 +843,11 @@ mod tests {
         assert!(reject_bcs_accept(&headers(&[("accept", "application/json")])).is_ok());
         assert!(reject_bcs_accept(&headers(&[("accept", "*/*")])).is_ok());
         // BCS preferred but JSON admitted -> we can still answer.
-        assert!(
-            reject_bcs_accept(&headers(&[("accept", "application/x-bcs, application/json")]))
-                .is_ok()
-        );
+        assert!(reject_bcs_accept(&headers(&[(
+            "accept",
+            "application/x-bcs, application/json"
+        )]))
+        .is_ok());
         assert!(reject_bcs_accept(&HeaderMap::new()).is_ok());
     }
 }

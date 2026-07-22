@@ -171,22 +171,14 @@ impl SessionWrapper {
     /// Executes a transaction and records it for GET /transactions/by_hash,
     /// holding the session lock across the whole execute -> assign-version ->
     /// store sequence so a concurrent submit can't interleave between the
-    /// commit and its bookkeeping (audit #10). `make_record` is called with the
-    /// committed ledger version, the VM status, and gas used while the lock is
-    /// still held. Executing the txn and then bumping `ops_count` /
+    /// commit and its bookkeeping (audit #10). Executing the txn and then bumping `ops_count` /
     /// `store_transaction` as separate calls would NOT be atomic — each takes
     /// its own lock, letting a concurrent submit interleave — which is the bug
     /// this method exists to avoid. Lock order inner -> ops_count -> tx_store
     /// matches `execute_transaction_traced_commit`.
-    pub fn execute_and_record<F>(
-        &self,
-        txn: SignedTransaction,
-        tx_hash: String,
-        make_record: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(u64, &VMStatus, u64) -> serde_json::Value,
-    {
+    pub fn execute_and_record(&self, txn: SignedTransaction) -> Result<()> {
+        let record_seed = CommittedRecordSeed::from_transaction(&txn);
+        let tx_hash = record_seed.hash.clone();
         let mut session = self.inner.lock();
         let (vm_status, output) = session.execute_transaction(txn)?;
         let version = {
@@ -195,7 +187,13 @@ impl SessionWrapper {
             *count
         };
         let gas_used = output.gas_used();
-        let record = make_record(version, &vm_status, gas_used);
+        let success = vm_status == VMStatus::Executed;
+        let vm_status = if success {
+            "Executed successfully".to_string()
+        } else {
+            format!("{:?}", vm_status)
+        };
+        let record = record_seed.build(success, &vm_status, gas_used, version);
         self.tx_store.lock().insert(tx_hash, record);
         Ok(())
     }
@@ -266,6 +264,7 @@ impl SessionWrapper {
         // path takes them in the reverse order.) The instrumented run is held
         // under the lock for its whole duration — this is intentionally not a
         // fast path.
+        let record_seed = CommittedRecordSeed::from_transaction(&txn);
         let mut session = self.inner.lock();
         let (output, response) = trace_on(&session, &txn)?;
         if let Some(output) = output {
@@ -275,7 +274,12 @@ impl SessionWrapper {
             // GET /transactions/by_hash resolves the committed trace.
             session.commit_write_set(output.write_set())?;
             self.increment_ops();
-            let record = build_committed_record(&txn, &response, self.get_ops_count());
+            let record = record_seed.build(
+                response.success,
+                &response.vm_status,
+                response.gas_used,
+                self.get_ops_count(),
+            );
             self.store_transaction(response.txn_hash.clone(), record);
         }
         // None = discarded by validation: never executed; nothing to commit or store.
@@ -411,52 +415,65 @@ pub fn create_session(options: SessionOptions) -> Result<SessionWrapper> {
     })
 }
 
-/// Entry-frame seed extracted from the transaction payload (the entry function
+/// Entry point extracted from the transaction payload (the entry function
 /// produces no `charge_call`, so the tracer must be pre-seeded with it).
-struct EntrySeed {
-    module: Option<ModuleId>,
-    function: Option<Identifier>,
-    ty_args: Vec<TypeTag>,
-    is_script: bool,
-    /// User-provided arg count (excludes VM-injected leading `&signer`s).
-    user_arg_count: usize,
+enum EntryPoint {
+    Function {
+        module: ModuleId,
+        function: Identifier,
+        ty_args: Vec<TypeTag>,
+        user_arg_count: usize,
+    },
+    Script {
+        user_arg_count: usize,
+    },
+    Unknown,
 }
 
-fn extract_entry(txn: &SignedTransaction) -> EntrySeed {
-    fn from_ef(ef: &EntryFunction) -> EntrySeed {
-        EntrySeed {
-            module: Some(ef.module().clone()),
-            function: Some(ef.function().to_owned()),
+impl EntryPoint {
+    fn stub(&self) -> crate::trace::CallNode {
+        match self {
+            Self::Function {
+                module,
+                function,
+                ty_args,
+                ..
+            } => crate::trace::entry_stub(
+                Some(module.clone()),
+                Some(function.clone()),
+                ty_args.clone(),
+            ),
+            Self::Script { .. } | Self::Unknown => crate::trace::entry_stub(None, None, vec![]),
+        }
+    }
+}
+
+fn extract_entry(txn: &SignedTransaction) -> EntryPoint {
+    fn from_ef(ef: &EntryFunction) -> EntryPoint {
+        EntryPoint::Function {
+            module: ef.module().clone(),
+            function: ef.function().to_owned(),
             ty_args: ef.ty_args().to_vec(),
-            is_script: false,
             user_arg_count: ef.args().len(),
         }
     }
     // For scripts, the user args are the `Script::args()` (signers are injected
     // separately and not counted there), so stripping leading signers works the
     // same way as for entry functions.
-    fn script_seed(user_arg_count: usize) -> EntrySeed {
-        EntrySeed {
-            module: None,
-            function: None,
-            ty_args: vec![],
-            is_script: true,
-            user_arg_count,
-        }
+    fn script_entry(user_arg_count: usize) -> EntryPoint {
+        EntryPoint::Script { user_arg_count }
     }
-    // Truly-unknown payloads (multisig/module-bundle/encrypted): don't strip.
-    let unknown = script_seed(usize::MAX);
     match txn.payload() {
         TransactionPayload::EntryFunction(ef) => from_ef(ef),
-        TransactionPayload::Script(s) => script_seed(s.args().len()),
+        TransactionPayload::Script(s) => script_entry(s.args().len()),
         TransactionPayload::Payload(TransactionPayloadInner::V1 { executable, .. }) => {
             match executable {
                 TransactionExecutable::EntryFunction(ef) => from_ef(ef),
-                TransactionExecutable::Script(s) => script_seed(s.args().len()),
-                _ => unknown,
+                TransactionExecutable::Script(s) => script_entry(s.args().len()),
+                _ => EntryPoint::Unknown,
             }
         }
-        _ => unknown,
+        _ => EntryPoint::Unknown,
     }
 }
 
@@ -475,7 +492,7 @@ fn trace_on(
     txn: &SignedTransaction,
 ) -> Result<(Option<TransactionOutput>, TraceResponse)> {
     let tx_hash = format!("0x{}", hex::encode(txn.committed_hash().to_vec()));
-    let seed = extract_entry(txn);
+    let entry = extract_entry(txn);
 
     let state_store = session.state_store();
     let env = AptosEnvironment::new(state_store);
@@ -496,18 +513,21 @@ fn trace_on(
         &code_storage,
         txn,
         &log_context,
-        |prod| {
-            if seed.is_script {
-                TracerMeter::new_script(prod, seed.user_arg_count)
-            } else {
-                TracerMeter::new_function(
-                    prod,
-                    seed.module.clone().expect("entry function has a module"),
-                    seed.function.clone().expect("entry function has a name"),
-                    seed.ty_args.clone(),
-                    seed.user_arg_count,
-                )
-            }
+        |prod| match &entry {
+            EntryPoint::Function {
+                module,
+                function,
+                ty_args,
+                user_arg_count,
+            } => TracerMeter::new_function(
+                prod,
+                module.clone(),
+                function.clone(),
+                ty_args.clone(),
+                *user_arg_count,
+            ),
+            EntryPoint::Script { user_arg_count } => TracerMeter::new_script(prod, *user_arg_count),
+            EntryPoint::Unknown => TracerMeter::new_unknown(prod),
         },
         &aux,
     );
@@ -517,11 +537,7 @@ fn trace_on(
         Err(status) => {
             // Discarded before execution — return a structured response (entry
             // frame only), not an error.
-            let root = crate::trace::entry_stub(
-                seed.module.clone(),
-                seed.function.clone(),
-                seed.ty_args.clone(),
-            );
+            let root = entry.stub();
             let response = build_response(tx_hash, &status, 0, root, vec![]);
             return Ok((None, response));
         }
@@ -550,27 +566,49 @@ fn trace_on(
     Ok((Some(txn_output), response))
 }
 
-/// Builds the committed-transaction record stored for GET /transactions/by_hash,
-/// matching the shape `submit_transaction` produces.
-fn build_committed_record(
-    txn: &SignedTransaction,
-    response: &TraceResponse,
-    version: u64,
-) -> serde_json::Value {
-    serde_json::json!({
-        "type": "user_transaction",
-        "hash": response.txn_hash,
-        "success": response.success,
-        "vm_status": response.vm_status,
-        "version": version.to_string(),
-        "sender": format!("0x{}", hex::encode(txn.sender().to_vec())),
-        "sequence_number": txn.sequence_number().to_string(),
-        "max_gas_amount": txn.max_gas_amount().to_string(),
-        "gas_unit_price": txn.gas_unit_price().to_string(),
-        "expiration_timestamp_secs": txn.expiration_timestamp_secs().to_string(),
-        "gas_used": response.gas_used.to_string(),
-        "timestamp": "0"
-    })
+struct CommittedRecordSeed {
+    hash: String,
+    sender: String,
+    sequence_number: String,
+    max_gas_amount: String,
+    gas_unit_price: String,
+    expiration_timestamp_secs: String,
+}
+
+impl CommittedRecordSeed {
+    fn from_transaction(txn: &SignedTransaction) -> Self {
+        Self {
+            hash: format!("0x{}", hex::encode(txn.committed_hash().to_vec())),
+            sender: format!("0x{}", hex::encode(txn.sender().to_vec())),
+            sequence_number: txn.sequence_number().to_string(),
+            max_gas_amount: txn.max_gas_amount().to_string(),
+            gas_unit_price: txn.gas_unit_price().to_string(),
+            expiration_timestamp_secs: txn.expiration_timestamp_secs().to_string(),
+        }
+    }
+
+    fn build(
+        &self,
+        success: bool,
+        vm_status: &str,
+        gas_used: u64,
+        version: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "type": "user_transaction",
+            "hash": self.hash,
+            "success": success,
+            "vm_status": vm_status,
+            "version": version.to_string(),
+            "sender": self.sender,
+            "sequence_number": self.sequence_number,
+            "max_gas_amount": self.max_gas_amount,
+            "gas_unit_price": self.gas_unit_price,
+            "expiration_timestamp_secs": self.expiration_timestamp_secs,
+            "gas_used": gas_used.to_string(),
+            "timestamp": "0"
+        })
+    }
 }
 
 fn copy_session_file(from_dir: &Path, to_dir: &Path, file_name: &str) -> Result<()> {
@@ -663,6 +701,27 @@ fn redact_url_for_log(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_record_has_expected_wire_shape() {
+        let seed = CommittedRecordSeed {
+            hash: "0xabc".into(),
+            sender: "0x1".into(),
+            sequence_number: "2".into(),
+            max_gas_amount: "3".into(),
+            gas_unit_price: "4".into(),
+            expiration_timestamp_secs: "5".into(),
+        };
+        assert_eq!(
+            seed.build(true, "Executed successfully", 6, 7),
+            serde_json::json!({
+                "type": "user_transaction", "hash": "0xabc", "success": true,
+                "vm_status": "Executed successfully", "version": "7", "sender": "0x1",
+                "sequence_number": "2", "max_gas_amount": "3", "gas_unit_price": "4",
+                "expiration_timestamp_secs": "5", "gas_used": "6", "timestamp": "0"
+            })
+        );
+    }
 
     #[test]
     fn tx_store_evicts_oldest_first() {
