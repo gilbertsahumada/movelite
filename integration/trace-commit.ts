@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   Account,
   Aptos,
@@ -11,8 +13,10 @@ import {
 
 const url = process.env.MOVELITE_URL;
 const token = process.env.MOVELITE_TOKEN;
+const sessionDir = process.env.MOVELITE_SESSION_DIR;
 assert(url, "MOVELITE_URL is required");
 assert(token, "MOVELITE_TOKEN is required");
+assert(sessionDir, "MOVELITE_SESSION_DIR is required");
 
 const aptos = new Aptos(
   new AptosConfig({ network: Network.CUSTOM, fullnode: `${url}/v1` }),
@@ -46,6 +50,18 @@ async function trace(transaction: SimpleTransaction, query = ""): Promise<Respon
   });
 }
 
+async function ledgerVersion(): Promise<bigint> {
+  const response = await fetch(`${url}/v1/`);
+  assert.equal(response.status, 200);
+  return BigInt((await response.json() as Record<string, string>).ledger_version);
+}
+
+function persistedState(): string {
+  return ["config.json", "delta.json"]
+    .map((name) => readFileSync(resolve(sessionDir, name), "utf8"))
+    .join("\n");
+}
+
 async function main(): Promise<void> {
   const funded = await fetch(
     `${url}/mint?address=${signer.accountAddress}&amount=10000000000`,
@@ -61,7 +77,8 @@ async function main(): Promise<void> {
   const sequenceBefore = (await aptos.getAccountInfo({
     accountAddress: signer.accountAddress,
   })).sequence_number;
-  const ledgerBefore = (await aptos.getLedgerInfo()).ledger_version;
+  const ledgerBefore = await ledgerVersion();
+  const filesBefore = persistedState();
 
   const dryResponse = await trace(await buildTransfer());
   assert.equal(dryResponse.status, 200);
@@ -73,7 +90,8 @@ async function main(): Promise<void> {
     (await aptos.getAccountInfo({ accountAddress: signer.accountAddress })).sequence_number,
     sequenceBefore,
   );
-  assert.equal((await aptos.getLedgerInfo()).ledger_version, ledgerBefore);
+  assert.equal(await ledgerVersion(), ledgerBefore);
+  assert.equal(persistedState(), filesBefore, "dry trace must not write session files");
   console.log("PASS: dry trace returns a tree without mutating state");
 
   // Default auth intentionally permits Aptos-compatible mutation endpoints;
@@ -86,7 +104,7 @@ async function main(): Promise<void> {
     BigInt((await aptos.getAccountInfo({ accountAddress: signer.accountAddress })).sequence_number),
     BigInt(sequenceBefore) + 1n,
   );
-  assert.equal(BigInt((await aptos.getLedgerInfo()).ledger_version), BigInt(ledgerBefore) + 1n);
+  assert.equal(await ledgerVersion(), ledgerBefore + 1n);
 
   const byHash = await fetch(`${url}/v1/transactions/by_hash/${committed.txn_hash}`);
   assert.equal(byHash.status, 200);

@@ -148,6 +148,14 @@ if ! cargo build -p movelite --release --features trace_patches > "$BUILD_LOG" 2
 fi
 tail -5 "$BUILD_LOG"
 
+# Optional unit-test pass while the temporary workspace member still exists.
+# CI enables this to avoid duplicating the workspace setup/cleanup logic.
+if [ "${MOVELITE_RUN_TESTS:-0}" = "1" ]; then
+    echo ""
+    echo "Running movelite unit tests..."
+    cargo test -p movelite --release --features trace_patches
+fi
+
 # Step 5: Copy binary
 cp "$SCRIPT_DIR/$APTOS_CORE_DIR/target/release/movelite" "$SCRIPT_DIR/target/movelite"
 

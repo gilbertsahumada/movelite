@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 const integrationDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(integrationDir, "..");
 const binary = resolve(repoRoot, "target", "movelite");
-const testFiles = ["integration.ts", "trace-commit.ts"];
+const testFiles = process.env.MOVELITE_BENCH
+  ? ["benchmark.ts"]
+  : ["integration.ts", "trace-commit.ts"];
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolvePort, reject) => {
@@ -92,7 +94,12 @@ async function main(): Promise<void> {
 
   try {
     await waitForReady(url);
-    const env = { ...process.env, MOVELITE_URL: url, MOVELITE_TOKEN: token };
+    const env = {
+      ...process.env,
+      MOVELITE_URL: url,
+      MOVELITE_TOKEN: token,
+      MOVELITE_SESSION_DIR: sessionDir,
+    };
     for (const file of testFiles) await runTest(file, env);
   } finally {
     await stop(server);

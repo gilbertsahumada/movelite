@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   Account,
   Aptos,
@@ -9,8 +11,10 @@ import {
 
 const url = process.env.MOVELITE_URL;
 const token = process.env.MOVELITE_TOKEN;
+const sessionDir = process.env.MOVELITE_SESSION_DIR;
 assert(url, "MOVELITE_URL is required");
 assert(token, "MOVELITE_TOKEN is required");
+assert(sessionDir, "MOVELITE_SESSION_DIR is required");
 
 const aptos = new Aptos(
   new AptosConfig({ network: Network.CUSTOM, fullnode: `${url}/v1` }),
@@ -35,6 +39,18 @@ function checkLedgerHeaders(response: Response): void {
 async function test(name: string, fn: () => Promise<void>): Promise<void> {
   await fn();
   console.log(`PASS: ${name}`);
+}
+
+async function ledgerVersion(): Promise<string> {
+  const response = await fetch(`${url}/v1/`);
+  assert.equal(response.status, 200);
+  return String((await response.json() as Record<string, unknown>).ledger_version);
+}
+
+function persistedState(): string {
+  return ["config.json", "delta.json"]
+    .map((name) => readFileSync(resolve(sessionDir, name), "utf8"))
+    .join("\n");
 }
 
 async function main(): Promise<void> {
@@ -111,7 +127,8 @@ async function main(): Promise<void> {
     assert.equal(funded.status, 200);
 
     const beforeAccount = await aptos.getAccountInfo({ accountAddress: address });
-    const beforeLedger = await aptos.getLedgerInfo();
+    const beforeLedger = await ledgerVersion();
+    const filesBefore = persistedState();
     const transaction = await aptos.transaction.build.simple({
       sender: signer.accountAddress,
       data: {
@@ -127,9 +144,10 @@ async function main(): Promise<void> {
     assert.equal(simulation.success, true, simulation.vm_status);
 
     const afterAccount = await aptos.getAccountInfo({ accountAddress: address });
-    const afterLedger = await aptos.getLedgerInfo();
+    const afterLedger = await ledgerVersion();
     assert.equal(afterAccount.sequence_number, beforeAccount.sequence_number);
-    assert.equal(afterLedger.ledger_version, beforeLedger.ledger_version);
+    assert.equal(afterLedger, beforeLedger);
+    assert.equal(persistedState(), filesBefore, "simulate must not write session files");
   });
 }
 

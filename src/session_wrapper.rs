@@ -117,7 +117,6 @@ pub struct SessionWrapper {
     inner: RwLock<Session>,
     ops_count: AtomicU64,
     tx_store: Mutex<TxStore>,
-    session_path: PathBuf,
     _temp_session_dir: Option<TempSessionDir>,
     chain_id: u64,
     max_view_gas: Option<u64>,
@@ -126,7 +125,6 @@ pub struct SessionWrapper {
 impl SessionWrapper {
     pub fn new(
         session: Session,
-        session_path: PathBuf,
         chain_id: u64,
         max_view_gas: Option<u64>,
     ) -> Self {
@@ -134,7 +132,6 @@ impl SessionWrapper {
             inner: RwLock::new(session),
             ops_count: AtomicU64::new(0),
             tx_store: Mutex::new(TxStore::with_capacity(TX_STORE_CAP)),
-            session_path,
             _temp_session_dir: None,
             chain_id,
             max_view_gas,
@@ -147,12 +144,10 @@ impl SessionWrapper {
         chain_id: u64,
         max_view_gas: Option<u64>,
     ) -> Self {
-        let session_path = temp_session_dir.path().to_path_buf();
         Self {
             inner: RwLock::new(session),
             ops_count: AtomicU64::new(0),
             tx_store: Mutex::new(TxStore::with_capacity(TX_STORE_CAP)),
-            session_path,
             _temp_session_dir: Some(temp_session_dir),
             chain_id,
             max_view_gas,
@@ -425,7 +420,7 @@ pub fn create_session(options: SessionOptions) -> Result<SessionWrapper> {
         Some(temp_dir) => {
             SessionWrapper::with_temp_dir(session, temp_dir, chain_id, options.max_view_gas)
         }
-        None => SessionWrapper::new(session, session_path, chain_id, options.max_view_gas),
+        None => SessionWrapper::new(session, chain_id, options.max_view_gas),
     })
 }
 
