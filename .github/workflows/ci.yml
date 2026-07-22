@@ -28,6 +28,13 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: integration/package-lock.json
+
       - name: Install build deps
         run: |
           sudo apt-get update
@@ -52,6 +59,14 @@ jobs:
 
       - name: Smoke test
         run: ./target/movelite --help
+
+      - name: Install integration test dependencies
+        working-directory: integration
+        run: npm ci
+
+      - name: Integration contract tests
+        working-directory: integration
+        run: npm test
 
       - name: Unit tests
         # build.sh's EXIT trap removes the workspace member, so re-add it. Using
