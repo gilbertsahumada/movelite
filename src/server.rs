@@ -34,10 +34,18 @@ pub struct ServerOptions {
 struct ServerState {
     session: SessionWrapper,
     options: ServerOptions,
+    vm_permits: Arc<tokio::sync::Semaphore>,
 }
 
 pub async fn run(session: SessionWrapper, port: u16, options: ServerOptions) -> Result<()> {
-    let state: AppState = Arc::new(ServerState { session, options });
+    let vm_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(1);
+    let state: AppState = Arc::new(ServerState {
+        session,
+        options,
+        vm_permits: Arc::new(tokio::sync::Semaphore::new(vm_workers)),
+    });
 
     let v1 = Router::new()
         .route("/", get(ledger_info))
@@ -62,28 +70,17 @@ pub async fn run(session: SessionWrapper, port: u16, options: ServerOptions) -> 
     // Layer order (axum applies bottom-up, so the LAST .layer() is outermost):
     // ledger-header injection stays outermost so even timeout/limit error
     // responses carry the `x-aptos-*` headers the Aptos REST client requires.
-    // HandleErrorLayer converts the timeout's BoxError into a response (Router
-    // services must be infallible); putting Timeout above ConcurrencyLimit
-    // makes the 30s budget also cover time spent queued on the semaphore.
     // GlobalConcurrencyLimitLayer (not ConcurrencyLimitLayer) shares one
-    // semaphore across all connections. The timeout drops the response but
-    // does NOT cancel the VM task — it runs to completion on the blocking
-    // pool; real cancellation would need a VM actor (out of scope).
+    // semaphore across all connections. VM work has a second, CPU-sized gate
+    // whose permit remains alive inside spawn_blocking even after a timeout.
     let app = Router::new()
         .route("/v1/", get(ledger_info))
         .nest("/v1", v1)
         .route("/mint", post(mint))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(
-            tower::ServiceBuilder::new()
-                .layer(axum::error_handling::HandleErrorLayer::new(
-                    handle_layer_error,
-                ))
-                .layer(tower::timeout::TimeoutLayer::new(REQUEST_TIMEOUT))
-                .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-                    MAX_CONCURRENT_REQUESTS,
-                )),
-        )
+        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
+            MAX_CONCURRENT_REQUESTS,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             inject_ledger_headers,
@@ -461,7 +458,7 @@ async fn submit_transaction(
     // bookkeeping (audit #10). Running the steps as separate SessionWrapper
     // calls would NOT be atomic — each takes its own lock.
     let record = {
-        run_blocking(&session, move |s| s.execute_and_record(txn))
+        run_blocking_committing(&session, move |s| s.execute_and_record(txn))
             .await
             .map_err(to_json_error)?
     };
@@ -559,8 +556,12 @@ async fn trace_transaction(
         require_auth(&headers, &session).map_err(to_json_error)?;
     }
 
-    let trace = run_blocking(&session, move |s| s.execute_transaction_traced(txn, commit))
-        .await
+    let trace_result = if commit {
+        run_blocking_committing(&session, move |s| s.execute_transaction_traced(txn, true)).await
+    } else {
+        run_blocking(&session, move |s| s.execute_transaction_traced(txn, false)).await
+    };
+    let trace = trace_result
         .map_err(to_json_error)?
         .map_err(|e| to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
 
@@ -583,13 +584,9 @@ async fn mint(
     let addr = parse_address(&params.address)?;
 
     let amount = params.amount;
-    run_blocking(&session, move |s| -> anyhow::Result<()> {
-        s.fund_account(addr, amount)?;
-        s.increment_ops();
-        Ok(())
-    })
-    .await?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    run_blocking_committing(&session, move |s| s.fund_account(addr, amount))
+        .await?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(serde_json::json!({
         "status": "ok",
@@ -609,15 +606,64 @@ where
     F: FnOnce(&SessionWrapper) -> R + Send + 'static,
     R: Send + 'static,
 {
-    let state = state.clone();
-    tokio::task::spawn_blocking(move || f(&state.session))
+    run_vm_job(state, false, f).await
+}
+
+/// A mutating job can expire while queued, but once admitted it is awaited to
+/// its durable result. A client therefore never receives 408 followed by a
+/// late state mutation.
+async fn run_blocking_committing<R, F>(state: &AppState, f: F) -> Result<R, (StatusCode, String)>
+where
+    F: FnOnce(&SessionWrapper) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    run_vm_job(state, true, f).await
+}
+
+async fn run_vm_job<R, F>(
+    state: &AppState,
+    committing: bool,
+    f: F,
+) -> Result<R, (StatusCode, String)>
+where
+    F: FnOnce(&SessionWrapper) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let permit = tokio::time::timeout_at(deadline, state.vm_permits.clone().acquire_owned())
         .await
-        .map_err(|e| {
+        .map_err(|_| request_timeout_error())?
+        .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("VM task panicked: {e}"),
+                "VM executor closed".to_string(),
             )
-        })
+        })?;
+    let state = state.clone();
+    let mut task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(&state.session)
+    });
+    let joined = if committing {
+        task.await
+    } else {
+        tokio::time::timeout_at(deadline, &mut task)
+            .await
+            .map_err(|_| request_timeout_error())?
+    };
+    joined.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("VM task panicked: {e}"),
+        )
+    })
+}
+
+fn request_timeout_error() -> (StatusCode, String) {
+    (
+        StatusCode::REQUEST_TIMEOUT,
+        format!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
+    )
 }
 
 /// Canonical Aptos REST error body.
@@ -684,21 +730,6 @@ fn reject_bcs_accept(headers: &HeaderMap) -> Result<(), ApiError> {
         ));
     }
     Ok(())
-}
-
-/// Converts tower-layer errors (the Router itself must be infallible).
-async fn handle_layer_error(err: tower::BoxError) -> (StatusCode, String) {
-    if err.is::<tower::timeout::error::Elapsed>() {
-        (
-            StatusCode::REQUEST_TIMEOUT,
-            format!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
-        )
-    } else {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("service error: {err}"),
-        )
-    }
 }
 
 fn serialize_view_arg(v: &serde_json::Value) -> Result<Vec<u8>, (StatusCode, String)> {

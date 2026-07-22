@@ -53,6 +53,10 @@ enum Commands {
         /// Require the movelite auth token for Aptos-compatible mutating endpoints too
         #[arg(long, conflicts_with = "no_auth")]
         strict_local_auth: bool,
+
+        /// Maximum gas allowed for view functions (unlimited when omitted)
+        #[arg(long)]
+        max_view_gas: Option<u64>,
     },
     /// Show version
     Version,
@@ -73,6 +77,7 @@ async fn main() -> Result<()> {
             auth_token,
             no_auth,
             strict_local_auth,
+            max_view_gas,
         } => {
             eprintln!("movelite v{}", env!("CARGO_PKG_VERSION"));
             eprintln!();
@@ -83,6 +88,7 @@ async fn main() -> Result<()> {
                 chain_id,
                 session_dir,
                 reset,
+                max_view_gas,
             })?;
 
             let token = if no_auth {

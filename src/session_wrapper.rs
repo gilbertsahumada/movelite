@@ -1,5 +1,6 @@
 use crate::trace::{build_response, TraceResponse, TracerMeter};
 use anyhow::Result;
+use aptos_resource_viewer::{AnnotatedMoveValue, AptosValueAnnotator};
 use aptos_transaction_simulation::SimulationStateStore;
 use aptos_transaction_simulation_session::Session;
 use aptos_types::account_address::AccountAddress;
@@ -23,9 +24,10 @@ use move_core_types::language_storage::{ModuleId, StructTag, TypeTag};
 // `lock().unwrap()`, turning one bad transaction into a full-server DoS
 // (audit #11). Panic visibility is preserved by the server's spawn_blocking
 // wrapper (JoinError -> 500 on the offending request only).
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Owns an ephemeral session directory and removes it when its work is done.
 /// The random name plus atomic `create_dir` avoids predictable-name races.
@@ -108,44 +110,60 @@ pub struct SessionOptions {
     pub chain_id: Option<u8>,
     pub session_dir: Option<PathBuf>,
     pub reset: bool,
+    pub max_view_gas: Option<u64>,
 }
 
 pub struct SessionWrapper {
-    inner: Mutex<Session>,
-    ops_count: Mutex<u64>,
+    inner: RwLock<Session>,
+    ops_count: AtomicU64,
     tx_store: Mutex<TxStore>,
     session_path: PathBuf,
     _temp_session_dir: Option<TempSessionDir>,
     chain_id: u64,
+    max_view_gas: Option<u64>,
 }
 
 impl SessionWrapper {
-    pub fn new(session: Session, session_path: PathBuf, chain_id: u64) -> Self {
+    pub fn new(
+        session: Session,
+        session_path: PathBuf,
+        chain_id: u64,
+        max_view_gas: Option<u64>,
+    ) -> Self {
         Self {
-            inner: Mutex::new(session),
-            ops_count: Mutex::new(0),
+            inner: RwLock::new(session),
+            ops_count: AtomicU64::new(0),
             tx_store: Mutex::new(TxStore::with_capacity(TX_STORE_CAP)),
             session_path,
             _temp_session_dir: None,
             chain_id,
+            max_view_gas,
         }
     }
 
-    fn with_temp_dir(session: Session, temp_session_dir: TempSessionDir, chain_id: u64) -> Self {
+    fn with_temp_dir(
+        session: Session,
+        temp_session_dir: TempSessionDir,
+        chain_id: u64,
+        max_view_gas: Option<u64>,
+    ) -> Self {
         let session_path = temp_session_dir.path().to_path_buf();
         Self {
-            inner: Mutex::new(session),
-            ops_count: Mutex::new(0),
+            inner: RwLock::new(session),
+            ops_count: AtomicU64::new(0),
             tx_store: Mutex::new(TxStore::with_capacity(TX_STORE_CAP)),
             session_path,
             _temp_session_dir: Some(temp_session_dir),
             chain_id,
+            max_view_gas,
         }
     }
 
     pub fn fund_account(&self, address: AccountAddress, amount: u64) -> Result<()> {
-        let mut session = self.inner.lock();
-        session.fund_account(address, amount)
+        let mut session = self.inner.write();
+        session.fund_account(address, amount)?;
+        self.next_version();
+        Ok(())
     }
 
     pub fn execute_view_function(
@@ -155,8 +173,22 @@ impl SessionWrapper {
         ty_args: Vec<TypeTag>,
         args: Vec<Vec<u8>>,
     ) -> Result<Vec<serde_json::Value>> {
-        let mut session = self.inner.lock();
-        session.execute_view_function(module_id, function_name, ty_args, args)
+        let session = self.inner.read();
+        let output = AptosVM::execute_view_function(
+            session.state_store(),
+            module_id.clone(),
+            function_name.clone(),
+            ty_args.clone(),
+            args,
+            self.max_view_gas.unwrap_or(u64::MAX),
+        );
+        let values = output.values.map_err(|e| anyhow::anyhow!(e))?;
+        let annotator = AptosValueAnnotator::new(session.state_store());
+        annotator
+            .view_function_returns(&module_id, &function_name, &ty_args, &values)?
+            .into_iter()
+            .map(|value| Ok(aptos_api_types::MoveValue::try_from(value)?.json()?))
+            .collect()
     }
 
     pub fn view_resource(
@@ -164,8 +196,17 @@ impl SessionWrapper {
         account_addr: AccountAddress,
         resource_tag: &StructTag,
     ) -> Result<Option<serde_json::Value>> {
-        let mut session = self.inner.lock();
-        session.view_resource(account_addr, resource_tag)
+        let session = self.inner.read();
+        let state_key = StateKey::resource(&account_addr, resource_tag)?;
+        match session.state_store().get_state_value_bytes(&state_key)? {
+            Some(bytes) => {
+                let annotator = AptosValueAnnotator::new(session.state_store());
+                let value =
+                    AnnotatedMoveValue::Struct(annotator.view_resource(resource_tag, &bytes)?);
+                Ok(Some(aptos_api_types::MoveValue::try_from(value)?.json()?))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Executes a transaction and records it for GET /transactions/by_hash,
@@ -179,13 +220,9 @@ impl SessionWrapper {
     pub fn execute_and_record(&self, txn: SignedTransaction) -> Result<()> {
         let record_seed = CommittedRecordSeed::from_transaction(&txn);
         let tx_hash = record_seed.hash.clone();
-        let mut session = self.inner.lock();
+        let mut session = self.inner.write();
         let (vm_status, output) = session.execute_transaction(txn)?;
-        let version = {
-            let mut count = self.ops_count.lock();
-            *count += 1;
-            *count
-        };
+        let version = self.next_version();
         let gas_used = output.gas_used();
         let success = vm_status == VMStatus::Executed;
         let vm_status = if success {
@@ -202,27 +239,15 @@ impl SessionWrapper {
         &self,
         txn: SignedTransaction,
     ) -> Result<(VMStatus, TransactionOutput)> {
-        let temp_dir = TempSessionDir::create("simulate")?;
-        let temp_path = temp_dir.path();
-
-        let result = (|| {
-            {
-                let _session_guard = self.inner.lock();
-                copy_session_file(&self.session_path, &temp_path, "config.json")?;
-                copy_session_file(&self.session_path, &temp_path, "delta.json")?;
-            }
-            let mut session = Session::load(&temp_path)?;
-            session.execute_transaction(txn)
-        })();
-
-        result
+        let session = self.inner.read();
+        execute_uncommitted(&session, &txn)
     }
 
     /// Executes a transaction through the instrumented (tracing) VM path and
     /// returns the Foundry-style call trace.
     ///
-    /// - `commit == false` (default): runs on a throwaway clone of the session,
-    ///   like `simulate_transaction` — never mutates state.
+    /// - `commit == false` (default): runs directly against a read-only view of
+    ///   the session and discards the output — never mutates state.
     /// - `commit == true`: runs on the live session and commits the write set in
     ///   a single pass (same state effect as `submit`), so callers get the trace
     ///   tree AND the committed result without re-executing.
@@ -239,21 +264,9 @@ impl SessionWrapper {
     }
 
     fn execute_transaction_traced_dry(&self, txn: SignedTransaction) -> Result<TraceResponse> {
-        let temp_dir = TempSessionDir::create("trace")?;
-        let temp_path = temp_dir.path();
-
-        let result = (|| {
-            {
-                let _session_guard = self.inner.lock();
-                copy_session_file(&self.session_path, &temp_path, "config.json")?;
-                copy_session_file(&self.session_path, &temp_path, "delta.json")?;
-            }
-            let session = Session::load(&temp_path)?;
-            let (_output, response) = trace_on(&session, &txn)?;
-            Ok(response)
-        })();
-
-        result
+        let session = self.inner.read();
+        let (_output, response) = trace_on(&session, &txn)?;
+        Ok(response)
     }
 
     fn execute_transaction_traced_commit(&self, txn: SignedTransaction) -> Result<TraceResponse> {
@@ -265,7 +278,7 @@ impl SessionWrapper {
         // under the lock for its whole duration — this is intentionally not a
         // fast path.
         let record_seed = CommittedRecordSeed::from_transaction(&txn);
-        let mut session = self.inner.lock();
+        let mut session = self.inner.write();
         let (output, response) = trace_on(&session, &txn)?;
         if let Some(output) = output {
             // Executed (kept): commit the write set (gas + state) like `submit`,
@@ -273,12 +286,12 @@ impl SessionWrapper {
             // sequence number. Then mirror submit's bookkeeping so
             // GET /transactions/by_hash resolves the committed trace.
             session.commit_write_set(output.write_set())?;
-            self.increment_ops();
+            let version = self.next_version();
             let record = record_seed.build(
                 response.success,
                 &response.vm_status,
                 response.gas_used,
-                self.get_ops_count(),
+                version,
             );
             self.store_transaction(response.txn_hash.clone(), record);
         }
@@ -297,7 +310,7 @@ impl SessionWrapper {
     }
 
     pub fn get_module_bytes(&self, addr: AccountAddress, name: &str) -> Result<Option<Vec<u8>>> {
-        let session = self.inner.lock();
+        let session = self.inner.read();
         let module_id = ModuleId::new(addr, Identifier::new(name)?);
         let state_key = StateKey::module_id(&module_id);
         match session.state_store().get_state_value_bytes(&state_key) {
@@ -313,7 +326,7 @@ impl SessionWrapper {
     /// GET /v1/accounts mirrors that. A missing `Features` resource (very old
     /// forked networks) counts as disabled.
     pub fn is_default_account_resource_enabled(&self) -> Result<bool> {
-        let session = self.inner.lock();
+        let session = self.inner.read();
         let features_tag = StructTag {
             address: AccountAddress::ONE,
             module: Identifier::new("features")?,
@@ -337,12 +350,11 @@ impl SessionWrapper {
     }
 
     pub fn get_ops_count(&self) -> u64 {
-        self.ops_count.lock().clone()
+        self.ops_count.load(Ordering::Acquire)
     }
 
-    pub fn increment_ops(&self) {
-        let mut count = self.ops_count.lock();
-        *count += 1;
+    fn next_version(&self) -> u64 {
+        self.ops_count.fetch_add(1, Ordering::AcqRel) + 1
     }
 }
 
@@ -410,9 +422,40 @@ pub fn create_session(options: SessionOptions) -> Result<SessionWrapper> {
     let chain_id = session.state_store().get_chain_id()?.id() as u64;
     eprintln!("Session ready at {}.", session_path.display());
     Ok(match temp_session_dir {
-        Some(temp_dir) => SessionWrapper::with_temp_dir(session, temp_dir, chain_id),
-        None => SessionWrapper::new(session, session_path, chain_id),
+        Some(temp_dir) => {
+            SessionWrapper::with_temp_dir(session, temp_dir, chain_id, options.max_view_gas)
+        }
+        None => SessionWrapper::new(session, session_path, chain_id, options.max_view_gas),
     })
+}
+
+/// Execute with the production gas meter without applying the resulting write
+/// set. Simulation and dry tracing therefore avoid a filesystem snapshot while
+/// preserving the exact VM result.
+fn execute_uncommitted(
+    session: &Session,
+    txn: &SignedTransaction,
+) -> Result<(VMStatus, TransactionOutput)> {
+    let state_store = session.state_store();
+    let env = AptosEnvironment::new(state_store);
+    let vm = AptosVM::new(&env, state_store);
+    let log_context = AdapterLogSchema::new(state_store.id(), 0);
+    let resolver = state_store.as_move_resolver();
+    let code_storage = state_store.as_aptos_code_storage(&env);
+    let (vm_status, vm_output) = vm.execute_user_transaction(
+        &resolver,
+        &code_storage,
+        txn,
+        &log_context,
+        &AuxiliaryInfo::new(
+            PersistedAuxiliaryInfo::V1 {
+                transaction_index: 0,
+            },
+            None,
+        ),
+    );
+    let output = vm_output.try_materialize_into_transaction_output(&resolver)?;
+    Ok((vm_status, output))
 }
 
 /// Entry point extracted from the transaction payload (the entry function
@@ -609,11 +652,6 @@ impl CommittedRecordSeed {
             "timestamp": "0"
         })
     }
-}
-
-fn copy_session_file(from_dir: &Path, to_dir: &Path, file_name: &str) -> Result<()> {
-    std::fs::copy(from_dir.join(file_name), to_dir.join(file_name))?;
-    Ok(())
 }
 
 fn parse_fork_url(raw: &str) -> Result<url::Url> {
