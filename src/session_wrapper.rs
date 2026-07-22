@@ -25,8 +25,38 @@ use move_core_types::language_storage::{ModuleId, StructTag, TypeTag};
 // wrapper (JoinError -> 500 on the offending request only).
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+
+/// Owns an ephemeral session directory and removes it when its work is done.
+/// The random name plus atomic `create_dir` avoids predictable-name races.
+struct TempSessionDir {
+    path: PathBuf,
+}
+
+impl TempSessionDir {
+    fn create(kind: &str) -> Result<Self> {
+        for _ in 0..16 {
+            let random = hex::encode(aptos_crypto::HashValue::random().to_vec());
+            let path = std::env::temp_dir().join(format!("movelite-{kind}-{random}"));
+            match create_private_temp_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        anyhow::bail!("failed to allocate a unique temporary {kind} directory")
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempSessionDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Max committed-transaction records kept for GET /transactions/by_hash.
 const TX_STORE_CAP: usize = 10_000;
@@ -85,6 +115,7 @@ pub struct SessionWrapper {
     ops_count: Mutex<u64>,
     tx_store: Mutex<TxStore>,
     session_path: PathBuf,
+    _temp_session_dir: Option<TempSessionDir>,
     chain_id: u64,
 }
 
@@ -95,6 +126,19 @@ impl SessionWrapper {
             ops_count: Mutex::new(0),
             tx_store: Mutex::new(TxStore::with_capacity(TX_STORE_CAP)),
             session_path,
+            _temp_session_dir: None,
+            chain_id,
+        }
+    }
+
+    fn with_temp_dir(session: Session, temp_session_dir: TempSessionDir, chain_id: u64) -> Self {
+        let session_path = temp_session_dir.path().to_path_buf();
+        Self {
+            inner: Mutex::new(session),
+            ops_count: Mutex::new(0),
+            tx_store: Mutex::new(TxStore::with_capacity(TX_STORE_CAP)),
+            session_path,
+            _temp_session_dir: Some(temp_session_dir),
             chain_id,
         }
     }
@@ -160,8 +204,8 @@ impl SessionWrapper {
         &self,
         txn: SignedTransaction,
     ) -> Result<(VMStatus, TransactionOutput)> {
-        let temp_path = make_temp_session_path("simulate")?;
-        std::fs::create_dir_all(&temp_path)?;
+        let temp_dir = TempSessionDir::create("simulate")?;
+        let temp_path = temp_dir.path();
 
         let result = (|| {
             {
@@ -173,16 +217,7 @@ impl SessionWrapper {
             session.execute_transaction(txn)
         })();
 
-        let cleanup_result = std::fs::remove_dir_all(&temp_path);
-        match (result, cleanup_result) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Ok(_), Err(e)) => Err(anyhow::anyhow!(
-                "simulation completed but failed to remove temp session {}: {}",
-                temp_path.display(),
-                e
-            )),
-            (Err(e), _) => Err(e),
-        }
+        result
     }
 
     /// Executes a transaction through the instrumented (tracing) VM path and
@@ -206,8 +241,8 @@ impl SessionWrapper {
     }
 
     fn execute_transaction_traced_dry(&self, txn: SignedTransaction) -> Result<TraceResponse> {
-        let temp_path = make_temp_session_path("trace")?;
-        std::fs::create_dir_all(&temp_path)?;
+        let temp_dir = TempSessionDir::create("trace")?;
+        let temp_path = temp_dir.path();
 
         let result = (|| {
             {
@@ -220,16 +255,7 @@ impl SessionWrapper {
             Ok(response)
         })();
 
-        let cleanup_result = std::fs::remove_dir_all(&temp_path);
-        match (result, cleanup_result) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Ok(_), Err(e)) => Err(anyhow::anyhow!(
-                "trace completed but failed to remove temp session {}: {}",
-                temp_path.display(),
-                e
-            )),
-            (Err(e), _) => Err(e),
-        }
+        result
     }
 
     fn execute_transaction_traced_commit(&self, txn: SignedTransaction) -> Result<TraceResponse> {
@@ -317,13 +343,30 @@ impl SessionWrapper {
 }
 
 pub fn create_session(options: SessionOptions) -> Result<SessionWrapper> {
-    let session_path = match options.session_dir {
-        Some(path) => path,
-        None => make_temp_session_path("session")?,
+    let parsed_fork_url = options
+        .fork_url
+        .as_deref()
+        .map(parse_fork_url)
+        .transpose()?;
+    let (session_path, temp_session_dir) = match options.session_dir {
+        Some(path) => (path, None),
+        None => {
+            let temp_dir = TempSessionDir::create("session")?;
+            (temp_dir.path().to_path_buf(), Some(temp_dir))
+        }
     };
 
+    if session_path.exists() {
+        validate_session_path(&session_path)?;
+    }
+
     if options.reset && session_path.exists() {
+        validate_reset_target(&session_path)?;
         std::fs::remove_dir_all(&session_path)?;
+    }
+
+    if !session_path.exists() {
+        create_private_dir(&session_path)?;
     }
 
     let session = if session_path.join("config.json").exists() {
@@ -337,10 +380,12 @@ pub fn create_session(options: SessionOptions) -> Result<SessionWrapper> {
             );
         }
 
-        match options.fork_url {
-            Some(url) => {
-                eprintln!("Forking from {}...", redact_url_for_log(&url));
-                let parsed_url = url::Url::parse(&url)?;
+        match parsed_fork_url {
+            Some(parsed_url) => {
+                eprintln!(
+                    "Forking from {}...",
+                    redact_url_for_log(parsed_url.as_str())
+                );
                 let fork_version = options.fork_version.unwrap_or(0);
                 Session::init_with_remote_state(&session_path, parsed_url, fork_version, None)?
             }
@@ -360,7 +405,10 @@ pub fn create_session(options: SessionOptions) -> Result<SessionWrapper> {
 
     let chain_id = session.state_store().get_chain_id()?.id() as u64;
     eprintln!("Session ready at {}.", session_path.display());
-    Ok(SessionWrapper::new(session, session_path, chain_id))
+    Ok(match temp_session_dir {
+        Some(temp_dir) => SessionWrapper::with_temp_dir(session, temp_dir, chain_id),
+        None => SessionWrapper::new(session, session_path, chain_id),
+    })
 }
 
 /// Entry-frame seed extracted from the transaction payload (the entry function
@@ -407,7 +455,7 @@ fn extract_entry(txn: &SignedTransaction) -> EntrySeed {
                 TransactionExecutable::Script(s) => script_seed(s.args().len()),
                 _ => unknown,
             }
-        },
+        }
         _ => unknown,
     }
 }
@@ -476,7 +524,7 @@ fn trace_on(
             );
             let response = build_response(tx_hash, &status, 0, root, vec![]);
             return Ok((None, response));
-        },
+        }
     };
 
     let txn_output = vm_output
@@ -525,14 +573,79 @@ fn build_committed_record(
     })
 }
 
-fn copy_session_file(from_dir: &PathBuf, to_dir: &PathBuf, file_name: &str) -> Result<()> {
+fn copy_session_file(from_dir: &Path, to_dir: &Path, file_name: &str) -> Result<()> {
     std::fs::copy(from_dir.join(file_name), to_dir.join(file_name))?;
     Ok(())
 }
 
-fn make_temp_session_path(kind: &str) -> Result<PathBuf> {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    Ok(std::env::temp_dir().join(format!("movelite-{}-{}-{}", kind, std::process::id(), nanos)))
+fn parse_fork_url(raw: &str) -> Result<url::Url> {
+    let parsed = url::Url::parse(raw)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("--fork-url must use http or https")
+    }
+    Ok(parsed)
+}
+
+fn validate_session_path(path: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        anyhow::bail!(
+            "session directory must not be a symbolic link: {}",
+            path.display()
+        );
+    }
+    if !metadata.is_dir() {
+        anyhow::bail!("session path is not a directory: {}", path.display());
+    }
+    Ok(())
+}
+
+fn validate_reset_target(path: &Path) -> Result<()> {
+    validate_session_path(path)?;
+    let target = std::fs::canonicalize(path)?;
+    let cwd = std::fs::canonicalize(std::env::current_dir()?)?;
+    if target.parent().is_none() || cwd.starts_with(&target) {
+        anyhow::bail!(
+            "refusing to reset root, the current directory, or one of its ancestors: {}",
+            path.display()
+        );
+    }
+
+    let mut entries = std::fs::read_dir(path)?;
+    if entries.next().is_none() {
+        return Ok(());
+    }
+    Session::load(path).map_err(|error| {
+        anyhow::anyhow!(
+            "refusing to reset non-empty directory that is not a valid movelite session ({}): {error}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn create_private_temp_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_temp_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
 }
 
 fn redact_url_for_log(raw: &str) -> String {
@@ -575,5 +688,59 @@ mod tests {
         store.insert("h3".to_string(), serde_json::json!(3));
         assert!(store.get("h1").is_none());
         assert_eq!(store.get("h2"), Some(&serde_json::json!(22)));
+    }
+
+    #[test]
+    fn fork_url_accepts_only_http_transports() {
+        assert!(parse_fork_url("https://example.test/v1").is_ok());
+        assert!(parse_fork_url("http://127.0.0.1:8080/v1").is_ok());
+        assert!(parse_fork_url("file:///etc/passwd").is_err());
+        assert!(parse_fork_url("ftp://example.test/state").is_err());
+        assert!(parse_fork_url("not a url").is_err());
+    }
+
+    #[test]
+    fn reset_accepts_empty_or_valid_session_directory() -> Result<()> {
+        let empty = TempSessionDir::create("test-reset-empty")?;
+        validate_reset_target(empty.path())?;
+
+        let valid = TempSessionDir::create("test-reset-valid")?;
+        Session::init(valid.path())?;
+        validate_reset_target(valid.path())?;
+        Ok(())
+    }
+
+    #[test]
+    fn reset_rejects_unrecognized_nonempty_directory_and_cwd() -> Result<()> {
+        let unrelated = TempSessionDir::create("test-reset-unrelated")?;
+        std::fs::write(unrelated.path().join("important.txt"), "keep me")?;
+        assert!(validate_reset_target(unrelated.path()).is_err());
+        assert!(validate_reset_target(&std::env::current_dir()?).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_path_rejects_symbolic_links() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let target = TempSessionDir::create("test-session-target")?;
+        let parent = TempSessionDir::create("test-session-link")?;
+        let link = parent.path().join("session");
+        symlink(target.path(), &link)?;
+        assert!(validate_session_path(&link).is_err());
+        assert!(validate_reset_target(&link).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporary_directories_are_private() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempSessionDir::create("test-private")?;
+        let mode = std::fs::metadata(temp.path())?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        Ok(())
     }
 }
