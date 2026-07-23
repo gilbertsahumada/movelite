@@ -5,6 +5,7 @@ target/
 build/
 node_modules/
 /docs
+.claude/
 
 # Local-only internal docs, never published
 AUDIT_FINDINGS.md
