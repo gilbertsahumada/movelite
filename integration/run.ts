@@ -8,9 +8,12 @@ import { fileURLToPath } from "node:url";
 const integrationDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(integrationDir, "..");
 const binary = resolve(repoRoot, "target", "movelite");
+// The files share one server and one mutable session, so each captures its own
+// "before" state and uses its own accounts. Order matters only in that a file
+// must not assume a version the previous one did not leave behind.
 const testFiles = process.env.MOVELITE_BENCH
   ? ["benchmark.ts"]
-  : ["integration.ts", "trace-commit.ts"];
+  : ["integration.ts", "trace-commit.ts", "concurrency.ts"];
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolvePort, reject) => {

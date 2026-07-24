@@ -19,24 +19,34 @@ const signer = Account.fromPrivateKey({
   privateKey: new Ed25519PrivateKey(`0x${"3".padStart(64, "0")}`),
 });
 
-function percentile(values: number[], fraction: number): number {
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * fraction))];
+const WARMUP = 10;
+const SAMPLES = 200;
+
+/// Nearest-rank percentile. `Math.floor(n * fraction)` is off by one at the
+/// top: with n=20 it selects index 19, so the reported "p95" was just the
+/// slowest sample. SAMPLES is high enough for the 95th to mean something.
+function percentile(sorted: number[], fraction: number): number {
+  const rank = Math.ceil(fraction * sorted.length);
+  return sorted[Math.min(sorted.length - 1, Math.max(0, rank - 1))];
 }
 
 async function measure(name: string, operation: () => Promise<unknown>): Promise<void> {
-  for (let i = 0; i < 3; i++) await operation();
+  for (let i = 0; i < WARMUP; i++) await operation();
   const samples: number[] = [];
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < SAMPLES; i++) {
     const start = performance.now();
     await operation();
     samples.push(performance.now() - start);
   }
+  samples.sort((a, b) => a - b);
+  const round = (value: number) => Number(value.toFixed(2));
   console.log(JSON.stringify({
     endpoint: name,
     samples: samples.length,
-    p50_ms: Number(percentile(samples, 0.50).toFixed(2)),
-    p95_ms: Number(percentile(samples, 0.95).toFixed(2)),
+    min_ms: round(samples[0]),
+    p50_ms: round(percentile(samples, 0.5)),
+    p95_ms: round(percentile(samples, 0.95)),
+    max_ms: round(samples[samples.length - 1]),
   }));
 }
 
@@ -60,10 +70,16 @@ async function main(): Promise<void> {
     senderAuthenticator: aptos.transaction.sign({ signer, transaction }),
   });
 
-  await measure("simulate", () => aptos.transaction.simulate.simple({
-    signerPublicKey: signer.publicKey,
-    transaction,
-  }));
+  // Assert success inside the measured operation: a regression that made
+  // simulation fail would still return 200 and would benchmark *faster*,
+  // so a functional break would read as a performance win.
+  await measure("simulate", async () => {
+    const [simulation] = await aptos.transaction.simulate.simple({
+      signerPublicKey: signer.publicKey,
+      transaction,
+    });
+    assert.equal(simulation.success, true, simulation.vm_status);
+  });
   await measure("trace_dry", async () => {
     const response = await fetch(`${url}/v1/transactions/trace`, {
       method: "POST",
@@ -71,7 +87,8 @@ async function main(): Promise<void> {
       body: signedBody,
     });
     assert.equal(response.status, 200);
-    await response.arrayBuffer();
+    const trace = await response.json() as { success: boolean; vm_status: string };
+    assert.equal(trace.success, true, trace.vm_status);
   });
 }
 

@@ -22,6 +22,10 @@ jobs:
   build-test:
     name: Build & test (linux-x64)
     runs-on: ubuntu-24.04
+    # The characteristic failure of a locking bug is a deadlock, not a failed
+    # assertion. Without this the job would inherit GitHub's 360-minute default
+    # and a hung test would burn six hours instead of reporting a failure.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 

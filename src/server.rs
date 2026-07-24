@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{Json, Response},
+    response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
@@ -35,6 +35,7 @@ struct ServerState {
     session: SessionWrapper,
     options: ServerOptions,
     vm_permits: Arc<tokio::sync::Semaphore>,
+    request_permits: Arc<tokio::sync::Semaphore>,
 }
 
 pub async fn run(session: SessionWrapper, port: u16, options: ServerOptions) -> Result<()> {
@@ -45,6 +46,7 @@ pub async fn run(session: SessionWrapper, port: u16, options: ServerOptions) -> 
         session,
         options,
         vm_permits: Arc::new(tokio::sync::Semaphore::new(vm_workers)),
+        request_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
     });
 
     let v1 = Router::new()
@@ -70,16 +72,18 @@ pub async fn run(session: SessionWrapper, port: u16, options: ServerOptions) -> 
     // Layer order (axum applies bottom-up, so the LAST .layer() is outermost):
     // ledger-header injection stays outermost so even timeout/limit error
     // responses carry the `x-aptos-*` headers the Aptos REST client requires.
-    // GlobalConcurrencyLimitLayer (not ConcurrencyLimitLayer) shares one
-    // semaphore across all connections. VM work has a second, CPU-sized gate
-    // whose permit remains alive inside spawn_blocking even after a timeout.
+    // Below it, `limit_concurrent_requests` caps in-flight requests across all
+    // connections *and* bounds how long a caller waits for a slot. VM work has
+    // a second, CPU-sized gate whose permit remains alive inside spawn_blocking
+    // even after a timeout.
     let app = Router::new()
         .route("/v1/", get(ledger_info))
         .nest("/v1", v1)
         .route("/mint", post(mint))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-            MAX_CONCURRENT_REQUESTS,
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_concurrent_requests,
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -136,6 +140,29 @@ async fn ledger_info(State(session): State<AppState>) -> Json<LedgerInfoResponse
 /// State from these response headers, not the JSON body; without them it fails
 /// with "Failed to build State from headers". Computed after the handler runs
 /// so the version reflects any state change (e.g. a committed transaction).
+/// Caps in-flight requests and bounds the wait for a slot.
+///
+/// This replaces `GlobalConcurrencyLimitLayer`, which queues without a
+/// deadline: once the limit was saturated, a caller could wait indefinitely
+/// before its own VM budget in `run_vm_job` even started, so the 30s ceiling
+/// only applied to requests lucky enough to be admitted. Timing out here keeps
+/// the whole queue-and-execute path bounded for read-only work, while
+/// committing work stays exempt from the *execution* deadline in `run_vm_job`
+/// so a mutation can never be abandoned mid-commit.
+async fn limit_concurrent_requests(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let acquired =
+        tokio::time::timeout_at(deadline, state.request_permits.clone().acquire_owned()).await;
+    let Ok(Ok(_permit)) = acquired else {
+        return to_json_error(request_timeout_error()).into_response();
+    };
+    next.run(req).await
+}
+
 async fn inject_ledger_headers(
     State(state): State<AppState>,
     req: Request,
@@ -685,6 +712,9 @@ fn to_json_error((status, message): (StatusCode, String)) -> ApiError {
         StatusCode::BAD_REQUEST => "invalid_input",
         StatusCode::UNAUTHORIZED => "unauthorized",
         StatusCode::NOT_FOUND => "not_found",
+        // Without this arm a timeout reports `internal_error`, so a client
+        // cannot tell a slow VM call from a genuine server fault.
+        StatusCode::REQUEST_TIMEOUT => "request_timeout",
         _ => "internal_error",
     };
     json_error(status, code, &message)
@@ -819,7 +849,7 @@ fn require_auth(headers: &HeaderMap, state: &ServerState) -> Result<(), (StatusC
         .get("x-movelite-token")
         .and_then(|v| v.to_str().ok());
 
-    if provided == Some(expected.as_str()) {
+    if provided.is_some_and(|p| token_matches(p, expected)) {
         Ok(())
     } else {
         Err((
@@ -827,6 +857,14 @@ fn require_auth(headers: &HeaderMap, state: &ServerState) -> Result<(), (StatusC
             "missing or invalid x-movelite-token".to_string(),
         ))
     }
+}
+
+/// Compare via SHA3-256 digests so equality timing is independent of how many
+/// leading bytes of the guess match the token (a plain `==` on the strings
+/// short-circuits at the first differing byte).
+fn token_matches(provided: &str, expected: &str) -> bool {
+    aptos_crypto::hash::HashValue::sha3_256_of(provided.as_bytes())
+        == aptos_crypto::hash::HashValue::sha3_256_of(expected.as_bytes())
 }
 
 #[cfg(test)]
@@ -880,5 +918,24 @@ mod tests {
         )]))
         .is_ok());
         assert!(reject_bcs_accept(&HeaderMap::new()).is_ok());
+    }
+
+    #[test]
+    fn token_matches_accepts_only_the_exact_token() {
+        let expected = "0123456789abcdef";
+        assert!(token_matches(expected, expected));
+        assert!(!token_matches("", expected));
+        assert!(!token_matches("0123456789abcde", expected));
+        assert!(!token_matches("0123456789abcdef0", expected));
+        // Sharing a long prefix must not match: the digest comparison exists
+        // so equality timing does not leak how much of the guess was right.
+        assert!(!token_matches("0123456789abcdee", expected));
+    }
+
+    #[test]
+    fn timeouts_report_a_distinct_error_code() {
+        let (status, body) = to_json_error(request_timeout_error());
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(body["error_code"], "request_timeout");
     }
 }

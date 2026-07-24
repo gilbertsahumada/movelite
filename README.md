@@ -55,6 +55,15 @@ cd movelite
 
 The build script clones `aptos-core` (pinned to the last Apache 2.0 commit) and compiles movelite as a workspace member. First build takes ~10-15 minutes; subsequent builds are fast (~3s).
 
+To run the test suites:
+
+```bash
+MOVELITE_RUN_TESTS=1 ./build.sh   # build, then the Rust unit tests
+cd integration && npm ci
+npm test                          # Aptos SDK contract tests against the built binary
+npm run bench                      # latency samples for simulate and dry trace
+```
+
 ### Run
 
 ```bash
@@ -153,7 +162,7 @@ movelite uses the `aptos-transaction-simulation-session` crate from aptos-core. 
 
 The HTTP server (axum) wraps the session behind an `RwLock` and translates REST requests into session method calls. Read-only VM work can run concurrently, while mutations take an exclusive lock and remain ordered. VM work runs on a bounded blocking pool sized from the available CPU parallelism so the async runtime stays responsive without oversubscribing the machine.
 
-Read-only VM requests have a 30s queue-and-execution deadline. Mutating requests may time out while queued, but once execution begins the server waits for the durable result instead of returning an error while a transaction could still commit in the background. Request bodies are limited to 2MB. Simulation and dry tracing run entirely in memory and do not rewrite session files.
+Concurrent requests are capped globally, and waiting for a slot is itself bounded by the 30s deadline -- a saturated server returns `408` rather than queueing callers indefinitely. Read-only VM requests carry that deadline through execution. Mutating requests may time out while queued, but once execution begins the server waits for the durable result instead of returning an error while a transaction could still commit in the background; they therefore have no execution deadline by design. Request bodies are limited to 2MB. Simulation and dry tracing run entirely in memory and do not rewrite session files.
 
 ## License
 
