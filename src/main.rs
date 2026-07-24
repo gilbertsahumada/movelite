@@ -47,12 +47,16 @@ enum Commands {
         auth_token: Option<String>,
 
         /// Disable local auth checks
-        #[arg(long)]
+        #[arg(long, conflicts_with = "strict_local_auth")]
         no_auth: bool,
 
         /// Require the movelite auth token for Aptos-compatible mutating endpoints too
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_auth")]
         strict_local_auth: bool,
+
+        /// Maximum gas allowed for view functions (unlimited when omitted)
+        #[arg(long)]
+        max_view_gas: Option<u64>,
     },
     /// Show version
     Version,
@@ -73,6 +77,7 @@ async fn main() -> Result<()> {
             auth_token,
             no_auth,
             strict_local_auth,
+            max_view_gas,
         } => {
             eprintln!("movelite v{}", env!("CARGO_PKG_VERSION"));
             eprintln!();
@@ -83,6 +88,7 @@ async fn main() -> Result<()> {
                 chain_id,
                 session_dir,
                 reset,
+                max_view_gas,
             })?;
 
             let token = if no_auth {
@@ -120,4 +126,21 @@ async fn main() -> Result<()> {
 
 fn generate_auth_token() -> String {
     hex::encode(HashValue::random().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_modes_are_mutually_exclusive() {
+        let result = Cli::try_parse_from(["movelite", "start", "--no-auth", "--strict-local-auth"]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn each_auth_mode_remains_valid_on_its_own() {
+        assert!(Cli::try_parse_from(["movelite", "start", "--no-auth"]).is_ok());
+        assert!(Cli::try_parse_from(["movelite", "start", "--strict-local-auth"]).is_ok());
+    }
 }

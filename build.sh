@@ -69,13 +69,49 @@ for PATCH in "$SCRIPT_DIR"/patches/aptos-core/*.patch; do
 done
 
 # Guard against unexpected edits to aptos-core: after the patches are applied,
-# the only diff in tracked source should be the patches themselves (plus the
-# Cargo manifest churn added below for the workspace member).
+# the only diff in tracked source should be exactly the versioned patches (plus
+# the Cargo manifest churn added below for the workspace member). Merely
+# allowlisting the four filenames is insufficient: stale or injected edits in
+# one of those files would otherwise be compiled into the release binary.
 if ! git diff --quiet -- ':!Cargo.toml' ':!Cargo.lock' ':!third_party/move/move-vm/types/src/gas.rs' ':!third_party/move/move-vm/runtime/src/interpreter.rs' ':!aptos-move/framework/src/natives/event.rs' ':!aptos-move/aptos-transaction-simulation-session/src/session.rs'; then
     echo "Cached aptos-core has unexpected uncommitted changes outside the trace patches." >&2
     echo "Clean it or remove $SCRIPT_DIR/$APTOS_CORE_DIR." >&2
     exit 1
 fi
+
+verify_trace_patch_diff() {
+    local temp_index expected_diff actual_diff patch
+    temp_index="$(mktemp)"
+    expected_diff="$(mktemp)"
+    actual_diff="$(mktemp)"
+    rm -f "$temp_index"
+
+    GIT_INDEX_FILE="$temp_index" git read-tree HEAD
+    for patch in "$SCRIPT_DIR"/patches/aptos-core/*.patch; do
+        [ -e "$patch" ] || continue
+        GIT_INDEX_FILE="$temp_index" git apply --cached "$patch"
+    done
+    GIT_INDEX_FILE="$temp_index" git diff --cached --binary -- \
+        third_party/move/move-vm/types/src/gas.rs \
+        third_party/move/move-vm/runtime/src/interpreter.rs \
+        aptos-move/framework/src/natives/event.rs \
+        aptos-move/aptos-transaction-simulation-session/src/session.rs > "$expected_diff"
+    git diff --binary HEAD -- \
+        third_party/move/move-vm/types/src/gas.rs \
+        third_party/move/move-vm/runtime/src/interpreter.rs \
+        aptos-move/framework/src/natives/event.rs \
+        aptos-move/aptos-transaction-simulation-session/src/session.rs > "$actual_diff"
+
+    if ! cmp -s "$expected_diff" "$actual_diff"; then
+        echo "Cached aptos-core trace-hook files do not exactly match the versioned patches." >&2
+        echo "Clean it or remove $SCRIPT_DIR/$APTOS_CORE_DIR." >&2
+        rm -f "$temp_index" "$expected_diff" "$actual_diff"
+        return 1
+    fi
+    rm -f "$temp_index" "$expected_diff" "$actual_diff"
+}
+
+verify_trace_patch_diff
 
 cleanup_workspace_member() {
     cd "$SCRIPT_DIR/$APTOS_CORE_DIR"
@@ -111,6 +147,14 @@ if ! cargo build -p movelite --release --features trace_patches > "$BUILD_LOG" 2
     exit 1
 fi
 tail -5 "$BUILD_LOG"
+
+# Optional unit-test pass while the temporary workspace member still exists.
+# CI enables this to avoid duplicating the workspace setup/cleanup logic.
+if [ "${MOVELITE_RUN_TESTS:-0}" = "1" ]; then
+    echo ""
+    echo "Running movelite unit tests..."
+    cargo test -p movelite --release --features trace_patches
+fi
 
 # Step 5: Copy binary
 cp "$SCRIPT_DIR/$APTOS_CORE_DIR/target/release/movelite" "$SCRIPT_DIR/target/movelite"

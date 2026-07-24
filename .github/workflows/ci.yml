@@ -22,11 +22,22 @@ jobs:
   build-test:
     name: Build & test (linux-x64)
     runs-on: ubuntu-24.04
+    # The characteristic failure of a locking bug is a deadlock, not a failed
+    # assertion. Without this the job would inherit GitHub's 360-minute default
+    # and a hung test would burn six hours instead of reporting a failure.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: integration/package-lock.json
 
       - name: Install build deps
         run: |
@@ -47,20 +58,17 @@ jobs:
 
       - name: Build movelite
         # Clones aptos-core (or reuses the cached target), applies the trace
-        # patches, and builds the release binary with --features trace_patches.
-        run: bash build.sh
+        # patches, builds the release binary, and tests the crate before the
+        # temporary workspace member is cleaned up.
+        run: MOVELITE_RUN_TESTS=1 bash build.sh
 
       - name: Smoke test
         run: ./target/movelite --help
 
-      - name: Unit tests
-        # build.sh's EXIT trap removes the workspace member, so re-add it. Using
-        # --release reuses the release artifacts build.sh just produced (the
-        # aptos-core dep tree), so only movelite's test harness recompiles.
-        run: |
-          grep -q '"movelite"' .aptos-core/Cargo.toml || \
-            sed -i 's/"vm-validator",/"vm-validator",\n    "movelite",/' .aptos-core/Cargo.toml
-          rm -rf .aptos-core/movelite && mkdir -p .aptos-core/movelite
-          sed 's|\.\./\.aptos-core/|\.\./|g' Cargo.toml > .aptos-core/movelite/Cargo.toml
-          ln -sf "$PWD/src" .aptos-core/movelite/src
-          cd .aptos-core && cargo test -p movelite --release --features trace_patches
+      - name: Install integration test dependencies
+        working-directory: integration
+        run: npm ci
+
+      - name: Integration contract tests
+        working-directory: integration
+        run: npm test

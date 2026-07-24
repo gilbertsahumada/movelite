@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{Json, Response},
+    response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
@@ -34,10 +34,20 @@ pub struct ServerOptions {
 struct ServerState {
     session: SessionWrapper,
     options: ServerOptions,
+    vm_permits: Arc<tokio::sync::Semaphore>,
+    request_permits: Arc<tokio::sync::Semaphore>,
 }
 
 pub async fn run(session: SessionWrapper, port: u16, options: ServerOptions) -> Result<()> {
-    let state: AppState = Arc::new(ServerState { session, options });
+    let vm_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(1);
+    let state: AppState = Arc::new(ServerState {
+        session,
+        options,
+        vm_permits: Arc::new(tokio::sync::Semaphore::new(vm_workers)),
+        request_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+    });
 
     let v1 = Router::new()
         .route("/", get(ledger_info))
@@ -62,28 +72,19 @@ pub async fn run(session: SessionWrapper, port: u16, options: ServerOptions) -> 
     // Layer order (axum applies bottom-up, so the LAST .layer() is outermost):
     // ledger-header injection stays outermost so even timeout/limit error
     // responses carry the `x-aptos-*` headers the Aptos REST client requires.
-    // HandleErrorLayer converts the timeout's BoxError into a response (Router
-    // services must be infallible); putting Timeout above ConcurrencyLimit
-    // makes the 30s budget also cover time spent queued on the semaphore.
-    // GlobalConcurrencyLimitLayer (not ConcurrencyLimitLayer) shares one
-    // semaphore across all connections. The timeout drops the response but
-    // does NOT cancel the VM task — it runs to completion on the blocking
-    // pool; real cancellation would need a VM actor (out of scope).
+    // Below it, `limit_concurrent_requests` caps in-flight requests across all
+    // connections *and* bounds how long a caller waits for a slot. VM work has
+    // a second, CPU-sized gate whose permit remains alive inside spawn_blocking
+    // even after a timeout.
     let app = Router::new()
         .route("/v1/", get(ledger_info))
         .nest("/v1", v1)
         .route("/mint", post(mint))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(
-            tower::ServiceBuilder::new()
-                .layer(axum::error_handling::HandleErrorLayer::new(
-                    handle_layer_error,
-                ))
-                .layer(tower::timeout::TimeoutLayer::new(REQUEST_TIMEOUT))
-                .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
-                    MAX_CONCURRENT_REQUESTS,
-                )),
-        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_concurrent_requests,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             inject_ledger_headers,
@@ -139,6 +140,29 @@ async fn ledger_info(State(session): State<AppState>) -> Json<LedgerInfoResponse
 /// State from these response headers, not the JSON body; without them it fails
 /// with "Failed to build State from headers". Computed after the handler runs
 /// so the version reflects any state change (e.g. a committed transaction).
+/// Caps in-flight requests and bounds the wait for a slot.
+///
+/// This replaces `GlobalConcurrencyLimitLayer`, which queues without a
+/// deadline: once the limit was saturated, a caller could wait indefinitely
+/// before its own VM budget in `run_vm_job` even started, so the 30s ceiling
+/// only applied to requests lucky enough to be admitted. Timing out here keeps
+/// the whole queue-and-execute path bounded for read-only work, while
+/// committing work stays exempt from the *execution* deadline in `run_vm_job`
+/// so a mutation can never be abandoned mid-commit.
+async fn limit_concurrent_requests(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let acquired =
+        tokio::time::timeout_at(deadline, state.request_permits.clone().acquire_owned()).await;
+    let Ok(Ok(_permit)) = acquired else {
+        return to_json_error(request_timeout_error()).into_response();
+    };
+    next.run(req).await
+}
+
 async fn inject_ledger_headers(
     State(state): State<AppState>,
     req: Request,
@@ -459,46 +483,13 @@ async fn submit_transaction(
     // execute_and_record holds the session lock across execute + version-bump +
     // store, so a concurrent submit can't interleave between the commit and its
     // bookkeeping (audit #10). Running the steps as separate SessionWrapper
-    // calls would NOT be atomic — each takes its own lock. The committed record
-    // is built inside the held lock via this closure.
+    // calls would NOT be atomic — each takes its own lock.
     let record = {
-        let hash_field = tx_hash.clone();
-        let sender = sender.clone();
-        let seq_num = seq_num.clone();
-        let max_gas = max_gas.clone();
-        let gas_price = gas_price.clone();
-        let expiration = expiration.clone();
-        let store_key = tx_hash.clone();
-        run_blocking(&session, move |s| {
-            s.execute_and_record(txn, store_key, |version, vm_status, gas_used| {
-                let success = *vm_status == aptos_types::vm_status::VMStatus::Executed;
-                let vm_status_str = if success {
-                    "Executed successfully".to_string()
-                } else {
-                    format!("{:?}", vm_status)
-                };
-                serde_json::json!({
-                    "type": "user_transaction",
-                    "hash": hash_field,
-                    "success": success,
-                    "vm_status": vm_status_str,
-                    "version": version.to_string(),
-                    "sender": sender,
-                    "sequence_number": seq_num,
-                    "max_gas_amount": max_gas,
-                    "gas_unit_price": gas_price,
-                    "expiration_timestamp_secs": expiration,
-                    "gas_used": gas_used.to_string(),
-                    "timestamp": "0"
-                })
-            })
-        })
-        .await
-        .map_err(to_json_error)?
+        run_blocking_committing(&session, move |s| s.execute_and_record(txn))
+            .await
+            .map_err(to_json_error)?
     };
-    record.map_err(|e| {
-        to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-    })?;
+    record.map_err(|e| to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
 
     Ok(Json(serde_json::json!({
         "type": "pending_transaction",
@@ -575,7 +566,7 @@ async fn trace_transaction(
     Query(params): Query<TraceParams>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<crate::trace::TraceResponse>, ApiError> {
     let commit = params.commit.unwrap_or(false);
     require_bcs_content_type(&headers)?;
     reject_bcs_accept(&headers)?;
@@ -592,14 +583,16 @@ async fn trace_transaction(
         require_auth(&headers, &session).map_err(to_json_error)?;
     }
 
-    let trace = run_blocking(&session, move |s| s.execute_transaction_traced(txn, commit))
-        .await
+    let trace_result = if commit {
+        run_blocking_committing(&session, move |s| s.execute_transaction_traced(txn, true)).await
+    } else {
+        run_blocking(&session, move |s| s.execute_transaction_traced(txn, false)).await
+    };
+    let trace = trace_result
         .map_err(to_json_error)?
         .map_err(|e| to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))?;
 
-    serde_json::to_value(trace)
-        .map(Json)
-        .map_err(|e| to_json_error((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())))
+    Ok(Json(trace))
 }
 
 #[derive(Deserialize)]
@@ -618,13 +611,9 @@ async fn mint(
     let addr = parse_address(&params.address)?;
 
     let amount = params.amount;
-    run_blocking(&session, move |s| -> anyhow::Result<()> {
-        s.fund_account(addr, amount)?;
-        s.increment_ops();
-        Ok(())
-    })
-    .await?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    run_blocking_committing(&session, move |s| s.fund_account(addr, amount))
+        .await?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(serde_json::json!({
         "status": "ok",
@@ -644,15 +633,64 @@ where
     F: FnOnce(&SessionWrapper) -> R + Send + 'static,
     R: Send + 'static,
 {
-    let state = state.clone();
-    tokio::task::spawn_blocking(move || f(&state.session))
+    run_vm_job(state, false, f).await
+}
+
+/// A mutating job can expire while queued, but once admitted it is awaited to
+/// its durable result. A client therefore never receives 408 followed by a
+/// late state mutation.
+async fn run_blocking_committing<R, F>(state: &AppState, f: F) -> Result<R, (StatusCode, String)>
+where
+    F: FnOnce(&SessionWrapper) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    run_vm_job(state, true, f).await
+}
+
+async fn run_vm_job<R, F>(
+    state: &AppState,
+    committing: bool,
+    f: F,
+) -> Result<R, (StatusCode, String)>
+where
+    F: FnOnce(&SessionWrapper) -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+    let permit = tokio::time::timeout_at(deadline, state.vm_permits.clone().acquire_owned())
         .await
-        .map_err(|e| {
+        .map_err(|_| request_timeout_error())?
+        .map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("VM task panicked: {e}"),
+                "VM executor closed".to_string(),
             )
-        })
+        })?;
+    let state = state.clone();
+    let mut task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(&state.session)
+    });
+    let joined = if committing {
+        task.await
+    } else {
+        tokio::time::timeout_at(deadline, &mut task)
+            .await
+            .map_err(|_| request_timeout_error())?
+    };
+    joined.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("VM task panicked: {e}"),
+        )
+    })
+}
+
+fn request_timeout_error() -> (StatusCode, String) {
+    (
+        StatusCode::REQUEST_TIMEOUT,
+        format!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
+    )
 }
 
 /// Canonical Aptos REST error body.
@@ -674,6 +712,9 @@ fn to_json_error((status, message): (StatusCode, String)) -> ApiError {
         StatusCode::BAD_REQUEST => "invalid_input",
         StatusCode::UNAUTHORIZED => "unauthorized",
         StatusCode::NOT_FOUND => "not_found",
+        // Without this arm a timeout reports `internal_error`, so a client
+        // cannot tell a slow VM call from a genuine server fault.
+        StatusCode::REQUEST_TIMEOUT => "request_timeout",
         _ => "internal_error",
     };
     json_error(status, code, &message)
@@ -719,21 +760,6 @@ fn reject_bcs_accept(headers: &HeaderMap) -> Result<(), ApiError> {
         ));
     }
     Ok(())
-}
-
-/// Converts tower-layer errors (the Router itself must be infallible).
-async fn handle_layer_error(err: tower::BoxError) -> (StatusCode, String) {
-    if err.is::<tower::timeout::error::Elapsed>() {
-        (
-            StatusCode::REQUEST_TIMEOUT,
-            format!("request timed out after {}s", REQUEST_TIMEOUT.as_secs()),
-        )
-    } else {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("service error: {err}"),
-        )
-    }
 }
 
 fn serialize_view_arg(v: &serde_json::Value) -> Result<Vec<u8>, (StatusCode, String)> {
@@ -819,9 +845,11 @@ fn require_auth(headers: &HeaderMap, state: &ServerState) -> Result<(), (StatusC
         return Ok(());
     };
 
-    let provided = headers.get("x-movelite-token").and_then(|v| v.to_str().ok());
+    let provided = headers
+        .get("x-movelite-token")
+        .and_then(|v| v.to_str().ok());
 
-    if provided == Some(expected.as_str()) {
+    if provided.is_some_and(|p| token_matches(p, expected)) {
         Ok(())
     } else {
         Err((
@@ -829,6 +857,14 @@ fn require_auth(headers: &HeaderMap, state: &ServerState) -> Result<(), (StatusC
             "missing or invalid x-movelite-token".to_string(),
         ))
     }
+}
+
+/// Compare via SHA3-256 digests so equality timing is independent of how many
+/// leading bytes of the guess match the token (a plain `==` on the strings
+/// short-circuits at the first differing byte).
+fn token_matches(provided: &str, expected: &str) -> bool {
+    aptos_crypto::hash::HashValue::sha3_256_of(provided.as_bytes())
+        == aptos_crypto::hash::HashValue::sha3_256_of(expected.as_bytes())
 }
 
 #[cfg(test)]
@@ -848,10 +884,7 @@ mod tests {
 
     #[test]
     fn content_type_sdk_bcs_passes() {
-        let h = headers(&[(
-            "content-type",
-            "application/x.aptos.signed_transaction+bcs",
-        )]);
+        let h = headers(&[("content-type", "application/x.aptos.signed_transaction+bcs")]);
         assert!(require_bcs_content_type(&h).is_ok());
     }
 
@@ -879,10 +912,30 @@ mod tests {
         assert!(reject_bcs_accept(&headers(&[("accept", "application/json")])).is_ok());
         assert!(reject_bcs_accept(&headers(&[("accept", "*/*")])).is_ok());
         // BCS preferred but JSON admitted -> we can still answer.
-        assert!(
-            reject_bcs_accept(&headers(&[("accept", "application/x-bcs, application/json")]))
-                .is_ok()
-        );
+        assert!(reject_bcs_accept(&headers(&[(
+            "accept",
+            "application/x-bcs, application/json"
+        )]))
+        .is_ok());
         assert!(reject_bcs_accept(&HeaderMap::new()).is_ok());
+    }
+
+    #[test]
+    fn token_matches_accepts_only_the_exact_token() {
+        let expected = "0123456789abcdef";
+        assert!(token_matches(expected, expected));
+        assert!(!token_matches("", expected));
+        assert!(!token_matches("0123456789abcde", expected));
+        assert!(!token_matches("0123456789abcdef0", expected));
+        // Sharing a long prefix must not match: the digest comparison exists
+        // so equality timing does not leak how much of the guess was right.
+        assert!(!token_matches("0123456789abcdee", expected));
+    }
+
+    #[test]
+    fn timeouts_report_a_distinct_error_code() {
+        let (status, body) = to_json_error(request_timeout_error());
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(body["error_code"], "request_timeout");
     }
 }
